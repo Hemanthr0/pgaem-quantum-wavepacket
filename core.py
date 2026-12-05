@@ -151,30 +151,72 @@ def zne_fixed(backend, circ, scales=(1, 3, 5), kind='richardson'):
     pos, mom = zip(*[backend.distributions(circ, s) for s in scales])
     return _clean(extrapolate(scales, pos, kind)), _clean(extrapolate(scales, mom, kind))
 
-def zne_adaptive(backend, circ, E0, tol=0.03, max_scale=7):
+def zne_adaptive(backend, circ, E0, tol=0.03, max_scale=7, shots=None, z=2.0):
     """
     Physics-guided adaptive ZNE.
       * Start cheap with scales (1,3).
       * Physical check: |E_mitigated - E0| / E0 (energy must be conserved).
-      * If the check passes -> stop (saves circuits).  If not -> add a larger noise scale
-        and choose, among candidate extrapolators, the one whose result best conserves energy.
+      * If the check passes -> stop (saves circuits).  Otherwise add a larger noise scale and
+        choose, among candidate extrapolators, the one that best conserves energy.
+      * Shot-aware mode (shots given): the tolerance is widened by z * sigma_E, where sigma_E is the
+        statistical uncertainty of the extrapolated energy, so the controller does not chase shot noise.
     """
     prob = backend.prob
     scales = [1, 3]
-    pos = [None, None]; mom = [None, None]
-    for i, s in enumerate(scales):
-        pos[i], mom[i] = backend.distributions(circ, s)
+    pos, mom = [], []
+    for s in scales:
+        p_, m_ = backend.distributions(circ, s)
+        pos.append(p_); mom.append(m_)
     while True:
-        cands = {}
-        for kind in (['linear'] if len(scales) == 2 else ['linear', 'quad', 'richardson']):
-            cands[kind] = (_clean(extrapolate(scales, pos, kind)), _clean(extrapolate(scales, mom, kind)))
-        resid = {k: abs(energy_of(prob, v) - E0) / E0 for k, v in cands.items()}
+        cands, resid, sigma = {}, {}, {}
+        kinds = ['linear'] if len(scales) == 2 else ['linear', 'quad', 'richardson']
+        for kind in kinds:
+            cp, cm = _clean(extrapolate(scales, pos, kind)), _clean(extrapolate(scales, mom, kind))
+            cands[kind] = (cp, cm)
+            resid[kind] = abs(energy_of(prob, (cp, cm)) - E0) / E0
+            w = zne_weights(scales, kind)
+            var = sum(wi ** 2 * energy_var(prob, pos[i], mom[i], shots) for i, wi in enumerate(w))
+            sigma[kind] = np.sqrt(var) / E0
         best = min(resid, key=resid.get)
-        if resid[best] < tol or scales[-1] >= max_scale:
-            return cands[best], dict(scales=list(scales), kind=best, resid=resid[best])
+        thresh = tol + (z * sigma[best] if shots else 0.0)
+        if resid[best] < thresh or scales[-1] >= max_scale:
+            return cands[best], dict(scales=list(scales), kind=best, resid=resid[best], sigma=sigma[best])
         nxt = scales[-1] + 2
         p_, m_ = backend.distributions(circ, nxt)
         scales.append(nxt); pos.append(p_); mom.append(m_)
+
+# ----------------------------------------------------------------- shot noise utilities
+def zne_weights(scales, kind):
+    """Linear weights w such that extrapolated value at zero noise = sum_i w_i * data_i."""
+    s = np.asarray(scales, float)
+    deg = {'linear': 1, 'quad': 2, 'richardson': len(s) - 1}[kind]
+    deg = min(deg, len(s) - 1)
+    V = np.vander(s, deg + 1, increasing=True)
+    return np.linalg.pinv(V)[0]
+
+def energy_var(prob, pos, mom, shots):
+    """Variance of the energy estimate E = <V> + <T> from `shots` samples per basis."""
+    if not shots:
+        return 0.0
+    vV = pos @ prob.V ** 2 - (pos @ prob.V) ** 2
+    vT = mom @ prob.T ** 2 - (mom @ prob.T) ** 2
+    return float(vV + vT) / shots
+
+class ReplayBackend:
+    """Replays pre-computed exact (noisy) distributions and adds finite-shot sampling."""
+    def __init__(self, prob, table, shots=None, seed=0):
+        self.prob, self.table, self.shots = prob, table, shots
+        self.rng = np.random.default_rng(seed)
+        self.n_exec = 0
+    def _sample(self, p):
+        if not self.shots:
+            return p
+        p = np.clip(p, 0, None); p = p / p.sum()
+        return self.rng.multinomial(self.shots, p) / self.shots
+    def distributions(self, k, scale=1):
+        pos, mom = self.table[(k, scale)]
+        self.n_exec += 2                      # one position + one momentum circuit
+        return self._sample(pos), self._sample(mom)
 
 # ----------------------------------------------------------------- metrics
 def tvd(p, q):
